@@ -1,0 +1,17 @@
+{
+  "name": "roomy-firefox",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-conflict Firefox MV3 wrapper and automated build pipeline for Planetes1mal/roomy",
+  "scripts": {
+    "build": "node scripts/build-firefox.mjs",
+    "lint": "web-ext lint --self-hosted -s dist/firefox",
+    "pack": "web-ext build -s dist/firefox -a web-ext-artifacts --overwrite-dest",
+    "sign": "web-ext sign --channel=unlisted -s dist/firefox -a web-ext-artifacts",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "web-ext": "^10.8.0"
+  }
+}
