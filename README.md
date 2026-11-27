@@ -9,7 +9,10 @@ Instead of modifying upstream Roomy source files directly, [`scripts/build-firef
 - Replaces `background.service_worker` with `background.scripts: ["src/shared/sites.js", "src/background.js"]` in `manifest.json`.
 - Injects `browser_specific_settings.gecko` (`id`: `roomy-firefox@beroberobaa.github.io`, `strict_min_version`: `142.0`, `data_collection_permissions`, and self-hosted `update_url`).
 - Strips `version_name` if present on upstream RC builds.
-- Guards `importScripts('shared/sites.js');` in `src/background.js` so it runs cleanly in Firefox's MV3 event page.
+- Guards `importScripts('shared/sites.js');` in `src/background.js` so it runs cleanly in Firefox's MV3 event page, and injects open tabs (including Gemini) on `permissions.onAdded`.
+- Mirrors `widerRoomySites` and `widerGeminiSettings` from `globalThis` onto `window` for Firefox content script sandboxes (`globalThis !== window`).
+- Applies a self-healing `capabilities` patch to `src/content/gemini-content.js` when omitted by upstream.
+- Checks and requests runtime host permissions for all sites (including `gemini.google.com`) in `src/popup/popup.js` and `src/popup/state.js` so Firefox MV3 users get an explicit **Allow** button if `host_permissions` isn't persistently granted yet.
 
 ## Local Development & Temporary Testing
 

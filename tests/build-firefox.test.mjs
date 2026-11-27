@@ -8,6 +8,8 @@ import {
   transformBackgroundJs,
   transformGeminiContentJs,
   transformManifest,
+  transformPopupJs,
+  transformPopupStateJs,
   transformSharedGlobalExport
 } from '../scripts/build-firefox.mjs';
 import { upsertUpdateEntry } from '../scripts/update-manifest.mjs';
@@ -60,14 +62,21 @@ test('transformManifest throws when background.service_worker diverges from expe
   );
 });
 
-test('transformBackgroundJs guards importScripts(shared/sites.js)', () => {
-  const input = "importScripts('shared/sites.js');\n\n(function () { console.log('ok'); })();\n";
+test('transformBackgroundJs guards importScripts and injects open tabs on permission change', () => {
+  const input = [
+    "importScripts('shared/sites.js');",
+    '',
+    'async function onPermissionsChanged() {',
+    '    await Promise.all([updateOptionalPermissions(), refreshIntro()]);',
+    '}'
+  ].join('\n');
   const output = transformBackgroundJs(input);
 
   assert.match(output, /^if \(typeof importScripts === 'function'\) importScripts\('shared\/sites\.js'\);/m);
+  assert.match(output, /await Promise\.all\(\[injectIntoOpenTabs\(contentScripts\), updateOptionalPermissions\(\), refreshIntro\(\)\]\);/);
 });
 
-test('transformBackgroundJs throws if importScripts is missing or has unexpected extra calls', () => {
+test('transformBackgroundJs throws if importScripts or onPermissionsChanged body is unexpected', () => {
   assert.throws(
     () => transformBackgroundJs('console.log("no import");'),
     /Expected importScripts/
@@ -76,6 +85,56 @@ test('transformBackgroundJs throws if importScripts is missing or has unexpected
     () => transformBackgroundJs("importScripts('shared/sites.js');\nimportScripts('extra.js');"),
     /Unexpected unguarded importScripts/
   );
+  assert.throws(
+    () => transformBackgroundJs("importScripts('shared/sites.js');\nasync function onPermissionsChanged() { return; }"),
+    /Expected updateOptionalPermissions/
+  );
+});
+
+test('transformPopupJs checks all sites instead of only optional sites', () => {
+  const input = [
+    'const [result] = await Promise.all([',
+    '    Promise.all(siteRegistry.optional().map(async site => {',
+    '        granted[site.id] = await chrome.permissions.contains({ origins: site.matches });',
+    '    }))',
+    ']);'
+  ].join('\n');
+
+  const output = transformPopupJs(input);
+  assert.match(output, /Promise\.all\(siteRegistry\.sites\.map\(async site =>/);
+  assert.doesNotMatch(output, /siteRegistry\.optional\(\)/);
+  assert.throws(() => transformPopupJs('console.log("other");'), /Expected siteRegistry\.optional\(\)/);
+});
+
+test('transformPopupStateJs enables runtime permission checks and requests for all sites', () => {
+  const input = [
+    'function isGranted(id) {',
+    '    const site = siteRegistry.get(id);',
+    "    return Boolean(site) && (site.access === 'required' || granted[id] === true);",
+    '}',
+    'function siteTabs(site) {',
+    "    const permitted = record.access === 'required'",
+    '        ? Promise.resolve(true)',
+    '        : chrome.permissions.contains({ origins: record.matches });',
+    '    return permitted;',
+    '}',
+    'async function refreshPermissions() {',
+    '    await Promise.all(siteRegistry.optional().map(async site => {',
+    '        granted[site.id] = await chrome.permissions.contains({ origins: site.matches });',
+    '    }));',
+    '}',
+    'function requestSiteAccess(site, button) {',
+    "    if (!record || record.access !== 'optional') return;",
+    '}'
+  ].join('\n');
+
+  const output = transformPopupStateJs(input);
+  assert.match(output, /return Boolean\(site\) && granted\[id\] === true;/);
+  assert.match(output, /const permitted = chrome\.permissions\.contains\(\{ origins: record\.matches \}\);/);
+  assert.match(output, /await Promise\.all\(siteRegistry\.sites\.map\(async site =>/);
+  assert.match(output, /if \(!record\) return;/);
+
+  assert.throws(() => transformPopupStateJs('function isGranted() {}'), /Expected isGranted\(\) permission pattern/);
 });
 
 test('transformSharedGlobalExport mirrors globalThis export onto window and validates marker', () => {
@@ -129,6 +188,9 @@ test('buildFirefox copies allowlisted files and writes transformed manifest and 
       'src/shared/settings-utils.js',
       'src/content/gemini-content.js',
       'src/popup/popup.html',
+      'src/popup/popup.js',
+      'src/popup/state.js',
+      'src/help/help.html',
       'src/help/help.html',
       '_locales/en/messages.json',
       'icons/icon16.png',
@@ -149,13 +211,24 @@ test('buildFirefox copies allowlisted files and writes transformed manifest and 
               ? '(function (global) { global.widerGeminiSettings = {}; })(globalThis);\n'
               : rel === 'src/content/gemini-content.js'
                 ? 'function getLayoutStatus() {\n    return {\n        width: { active: widthActive }, reading: { active: siteActive }\n    };\n}\n'
-                : `// ${rel}\n`;
+                : rel === 'src/popup/popup.js'
+                  ? 'Promise.all(siteRegistry.optional().map(async site => {\n    granted[site.id] = await chrome.permissions.contains({ origins: site.matches });\n}));\n'
+                  : rel === 'src/popup/state.js'
+                    ? [
+                        "return Boolean(site) && (site.access === 'required' || granted[id] === true);",
+                        "const permitted = record.access === 'required' ? Promise.resolve(true) : chrome.permissions.contains({ origins: record.matches });",
+                        'await Promise.all(siteRegistry.optional().map(async site => {',
+                        '    granted[site.id] = await chrome.permissions.contains({ origins: site.matches });',
+                        '}));',
+                        "if (!record || record.access !== 'optional') return;"
+                      ].join('\n')
+                    : `// ${rel}\n`;
       writeFileSync(target, content, 'utf8');
     }
 
     writeFileSync(
       path.join(upstreamDir, 'src/background.js'),
-      "importScripts('shared/sites.js');\nconsole.log('bg');\n",
+      "importScripts('shared/sites.js');\nasync function onPermissionsChanged() {\n    await Promise.all([updateOptionalPermissions(), refreshIntro()]);\n}\n",
       'utf8'
     );
     writeFileSync(
@@ -183,6 +256,9 @@ test('buildFirefox copies allowlisted files and writes transformed manifest and 
     assert.match(readFileSync(path.join(outDir, 'src/shared/sites.js'), 'utf8'), /window\.widerRoomySites = globalThis\.widerRoomySites;/);
     assert.match(readFileSync(path.join(outDir, 'src/shared/settings-utils.js'), 'utf8'), /window\.widerGeminiSettings = globalThis\.widerGeminiSettings;/);
     assert.match(readFileSync(path.join(outDir, 'src/content/gemini-content.js'), 'utf8'), /capabilities: \{ width: status, reading: siteActive \? 'active' : 'idle' \}/);
+    assert.match(readFileSync(path.join(outDir, 'src/background.js'), 'utf8'), /injectIntoOpenTabs\(contentScripts\)/);
+    assert.match(readFileSync(path.join(outDir, 'src/popup/popup.js'), 'utf8'), /siteRegistry\.sites\.map/);
+    assert.match(readFileSync(path.join(outDir, 'src/popup/state.js'), 'utf8'), /if \(!record\) return;/);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

@@ -41,6 +41,36 @@ const GEMINI_STATUS_PATTERN = /function getLayoutStatus\(\)\s*\{[\s\S]*?\n\s*\}/
 const GEMINI_STATUS_TARGET = 'width: { active: widthActive }, reading: { active: siteActive }';
 const GEMINI_STATUS_REPLACEMENT =
   "width: { active: widthActive }, reading: { active: siteActive }, capabilities: { width: status, reading: siteActive ? 'active' : 'idle' }";
+const BG_ON_PERMISSIONS_PATTERN = /\bfunction\s+onPermissionsChanged\s*\(/;
+const BG_ON_PERMISSIONS_TARGET = 'await Promise.all([updateOptionalPermissions(), refreshIntro()]);';
+const BG_ON_PERMISSIONS_REPLACEMENT =
+  'await Promise.all([injectIntoOpenTabs(contentScripts), updateOptionalPermissions(), refreshIntro()]);';
+const POPUP_PERMISSIONS_INIT_PATTERN =
+  /Promise\.all\(siteRegistry\.optional\(\)\.map\(async site => \{\s*granted\[site\.id\] = await chrome\.permissions\.contains\(\{ origins: site\.matches \}\);/;
+const STATE_PERMISSIONS_REFRESH_PATTERN =
+  /await Promise\.all\(siteRegistry\.optional\(\)\.map\(async site => \{\s*granted\[site\.id\] = await chrome\.permissions\.contains\(\{ origins: site\.matches \}\);/;
+const POPUP_STATE_TRANSFORMS = [
+  [
+    /return Boolean\(site\) && \(site\.access === 'required' \|\| granted\[id\] === true\);/,
+    'return Boolean(site) && granted[id] === true;',
+    'isGranted()'
+  ],
+  [
+    /const permitted = record\.access === 'required'\s*\?\s*Promise\.resolve\(true\)\s*:\s*chrome\.permissions\.contains\(\{ origins: record\.matches \}\);/,
+    'const permitted = chrome.permissions.contains({ origins: record.matches });',
+    'siteTabs()'
+  ],
+  [
+    STATE_PERMISSIONS_REFRESH_PATTERN,
+    match => match.replace('siteRegistry.optional()', 'siteRegistry.sites'),
+    'refreshPermissions()'
+  ],
+  [
+    /if \(!record \|\| record\.access !== 'optional'\) return;/,
+    'if (!record) return;',
+    'requestSiteAccess()'
+  ]
+];
 
 /**
  * Transform an upstream Chrome MV3 manifest into a Firefox MV3 manifest.
@@ -97,10 +127,53 @@ export function transformBackgroundJs(source) {
     throw new Error("Expected importScripts('shared/sites.js'); in src/background.js.");
   }
 
-  const transformed = source.replace(IMPORT_SCRIPTS_PATTERN, GUARDED_IMPORT_LINE);
+  let transformed = source.replace(IMPORT_SCRIPTS_PATTERN, GUARDED_IMPORT_LINE);
   const withoutGuarded = transformed.replaceAll(GUARDED_IMPORT_LINE, '');
   if (/\bimportScripts\s*\(/.test(withoutGuarded)) {
     throw new Error('Unexpected unguarded importScripts() call found in src/background.js.');
+  }
+
+  if (BG_ON_PERMISSIONS_PATTERN.test(transformed)) {
+    if (!transformed.includes(BG_ON_PERMISSIONS_TARGET)) {
+      throw new Error('Expected updateOptionalPermissions() call in onPermissionsChanged() in src/background.js.');
+    }
+    transformed = transformed.replace(BG_ON_PERMISSIONS_TARGET, BG_ON_PERMISSIONS_REPLACEMENT);
+  }
+
+  return transformed;
+}
+
+/**
+ * Check actual host permissions for all sites (including required sites) in src/popup/popup.js.
+ * @param {string} source
+ * @returns {string}
+ */
+export function transformPopupJs(source) {
+  if (typeof source !== 'string' || !POPUP_PERMISSIONS_INIT_PATTERN.test(source)) {
+    throw new Error('Expected siteRegistry.optional() permission initialization in src/popup/popup.js.');
+  }
+
+  return source.replace(POPUP_PERMISSIONS_INIT_PATTERN, match =>
+    match.replace('siteRegistry.optional()', 'siteRegistry.sites')
+  );
+}
+
+/**
+ * Treat Firefox MV3 required host permissions as revocable/grantable at runtime in src/popup/state.js.
+ * @param {string} source
+ * @returns {string}
+ */
+export function transformPopupStateJs(source) {
+  if (typeof source !== 'string') {
+    throw new Error('src/popup/state.js must be a string.');
+  }
+
+  let transformed = source;
+  for (const [pattern, replacement, label] of POPUP_STATE_TRANSFORMS) {
+    if (!pattern.test(transformed)) {
+      throw new Error(`Expected ${label} permission pattern in src/popup/state.js.`);
+    }
+    transformed = transformed.replace(pattern, replacement);
   }
 
   return transformed;
@@ -231,6 +304,12 @@ export function buildFirefox({ upstreamDir, outDir, config }) {
     } else if (rel === 'src/content/gemini-content.js') {
       const rawGemini = readFileSync(path.join(resolvedUpstream, rel), 'utf8');
       writeFileSync(dest, transformGeminiContentJs(rawGemini), 'utf8');
+    } else if (rel === 'src/popup/popup.js') {
+      const rawPopup = readFileSync(path.join(resolvedUpstream, rel), 'utf8');
+      writeFileSync(dest, transformPopupJs(rawPopup), 'utf8');
+    } else if (rel === 'src/popup/state.js') {
+      const rawState = readFileSync(path.join(resolvedUpstream, rel), 'utf8');
+      writeFileSync(dest, transformPopupStateJs(rawState), 'utf8');
     } else if (Object.hasOwn(transformedShared, rel)) {
       writeFileSync(dest, transformedShared[rel], 'utf8');
     } else {
