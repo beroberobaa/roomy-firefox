@@ -4,15 +4,13 @@ Automated, zero-conflict Firefox MV3 wrapper for [`Planetes1mal/roomy`](https://
 
 ## How It Works
 
-Instead of modifying upstream Roomy source files directly, [`scripts/build-firefox.mjs`](scripts/build-firefox.mjs) copies the upstream allowlisted extension files into `dist/firefox/` and applies minimal structural transforms:
+Instead of modifying upstream Roomy source files directly, [`scripts/build-firefox.mjs`](scripts/build-firefox.mjs) builds or reads the compiled upstream `dist/` bundle (`background.js`, `popup/*`, `options/*`, `content/*`, `fonts/*`, `icons/*`, `_locales/*`) into `dist/firefox/` and applies minimal Firefox MV3 transforms:
 
-- Replaces `background.service_worker` with `background.scripts: ["src/shared/sites.js", "src/background.js"]` in `manifest.json`.
+- Replaces `background.service_worker` with `background.scripts: ["background.js"]` in `manifest.json`.
 - Injects `browser_specific_settings.gecko` (`id`: `roomy-firefox@beroberobaa.github.io`, `strict_min_version`: `142.0`, `data_collection_permissions`, and self-hosted `update_url`).
-- Strips `version_name` if present on upstream RC builds.
-- Guards `importScripts('shared/sites.js');` in `src/background.js` so it runs cleanly in Firefox's MV3 event page, and injects open tabs (including Gemini) on `permissions.onAdded`.
-- Mirrors `widerRoomySites` and `widerGeminiSettings` from `globalThis` onto `window` for Firefox content script sandboxes (`globalThis !== window`).
-- Applies a self-healing `capabilities` patch to `src/content/gemini-content.js` when omitted by upstream.
-- Checks and requests runtime host permissions for all sites (including `gemini.google.com`) in `src/popup/popup.js` and `src/popup/state.js` so Firefox MV3 users get an explicit **Allow** button if `host_permissions` isn't persistently granted yet.
+- Strips Chrome-only manifest keys (`minimum_chrome_version`, `version_name`).
+- Updates `onPermissionsChanged()` in `background.js` to reconcile all sites (`SITES`) so granting Gemini host permission immediately injects into open Gemini tabs, and stubs Chrome-only `chrome.permissions.addHostAccessRequest`.
+- Wraps `chrome.runtime.getContexts` in `popup/popup.js` with a `chrome.tabs.query` fallback so clicking **Settings** works in Firefox.
 
 ## Local Development & Temporary Testing
 
@@ -27,19 +25,19 @@ Instead of modifying upstream Roomy source files directly, [`scripts/build-firef
    npm test
    npm run lint
    ```
-   *(To build from a local upstream checkout instead of downloading from GitHub, pass `-- --upstream-dir <path>`.)*
+   *(To build from an existing upstream `dist/` or repo checkout instead of downloading from GitHub, pass `-- --upstream-dir <path>`.)*
 
 3. **Test in Firefox (`about:debugging`):**
    - Open `about:debugging#/runtime/this-firefox` in desktop Firefox.
    - Click **Load Temporary Add-on…** and select `dist/firefox/manifest.json`.
    - Verify:
      - Background event page starts without errors.
-     - `gemini.google.com`: width slider/presets (`px` and `%`), reading density, font size stepper, code-block wrapping, user full-width toggle, task presets + Undo restore, and message-jump navigation bar.
-     - Optional sites (`chatgpt.com`, `claude.ai`, `chat.deepseek.com`, `google.com/?udm=50`): click **Allow** in the popup, accept Firefox's permission prompt (note: Firefox closes the popup when showing the native prompt), reopen the popup, and confirm controls apply immediately.
+     - `gemini.google.com`: width choices (`Original`, presets, slider), text size, spacing (`Original`/`Compact`/`Tighter`/`Custom`), Timeline hover/keyboard navigation, and the **Settings** button opening `options/options.html`.
+     - Optional sites (`chatgpt.com`, `claude.ai`, `chat.deepseek.com`, `grok.com`, `google.com/?udm=50`, `notebook.google.com`): grant access via the popup's **Turn on for all sites** or **Only this site** controls and confirm controls apply immediately.
 
 ## Automated Signing & Self-Hosted Auto-Updates
 
-The GitHub Actions workflow [`.github/workflows/sync-firefox.yml`](.github/workflows/sync-firefox.yml) runs daily (and manually via **workflow_dispatch**) to sync new stable releases from `Planetes1mal/roomy`, sign an unlisted `.xpi` via Mozilla AMO, attach it to a GitHub Release, and update [`updates.json`](updates.json).
+The GitHub Actions workflow [`.github/workflows/sync-firefox.yml`](.github/workflows/sync-firefox.yml) runs daily (and manually via **workflow_dispatch**) to sync new stable releases from `Planetes1mal/roomy`, build upstream, apply the Firefox MV3 transforms, sign an unlisted `.xpi` via Mozilla AMO, attach it to a GitHub Release, and update [`updates.json`](updates.json).
 
 ### One-Time Setup
 

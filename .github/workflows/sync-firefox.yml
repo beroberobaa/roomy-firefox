@@ -75,9 +75,15 @@ jobs:
           ref: ${{ steps.resolve.outputs.tag }}
           path: upstream
 
+      - name: Build upstream Planetes1mal/roomy
+        if: steps.resolve.outputs.already_released != 'true' || inputs.dry_run == true
+        run: |
+          npm --prefix upstream ci
+          npm --prefix upstream run build
+
       - name: Build Firefox MV3 bundle
         if: steps.resolve.outputs.already_released != 'true' || inputs.dry_run == true
-        run: node scripts/build-firefox.mjs --upstream-dir upstream --out-dir dist/firefox
+        run: node scripts/build-firefox.mjs --upstream-dir upstream/dist --out-dir dist/firefox
 
       - name: Run wrapper tests and web-ext lint
         if: steps.resolve.outputs.already_released != 'true' || inputs.dry_run == true

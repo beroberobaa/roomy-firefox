@@ -6,11 +6,8 @@ import test from 'node:test';
 import {
   buildFirefox,
   transformBackgroundJs,
-  transformGeminiContentJs,
   transformManifest,
-  transformPopupJs,
-  transformPopupStateJs,
-  transformSharedGlobalExport
+  transformPopupJs
 } from '../scripts/build-firefox.mjs';
 import { upsertUpdateEntry } from '../scripts/update-manifest.mjs';
 
@@ -25,22 +22,24 @@ const TEST_CONFIG = {
   }
 };
 
-test('transformManifest converts service_worker to scripts, adds gecko settings, and strips version_name', () => {
+test('transformManifest converts service_worker to scripts, strips Chrome-only keys, and adds gecko settings', () => {
   const upstreamManifest = {
     manifest_version: 3,
     name: '__MSG_appName__',
-    version: '3.3.1',
-    version_name: '3.3.1-rc.1',
+    version: '4.0.0',
+    version_name: '4.0.0-rc.1',
+    minimum_chrome_version: '123',
     background: {
-      service_worker: 'src/background.js'
+      service_worker: 'background.js'
     }
   };
 
   const result = transformManifest(upstreamManifest, TEST_CONFIG);
 
   assert.equal(result.version_name, undefined);
+  assert.equal(result.minimum_chrome_version, undefined);
   assert.deepEqual(result.background, {
-    scripts: ['src/shared/sites.js', 'src/background.js']
+    scripts: ['background.js']
   });
   assert.deepEqual(result.browser_specific_settings, {
     gecko: {
@@ -52,7 +51,8 @@ test('transformManifest converts service_worker to scripts, adds gecko settings,
       }
     }
   });
-  assert.equal(upstreamManifest.version_name, '3.3.1-rc.1');
+  assert.equal(upstreamManifest.version_name, '4.0.0-rc.1');
+  assert.equal(upstreamManifest.minimum_chrome_version, '123');
 });
 
 test('transformManifest throws when background.service_worker diverges from expected path', () => {
@@ -62,203 +62,114 @@ test('transformManifest throws when background.service_worker diverges from expe
   );
 });
 
-test('transformBackgroundJs guards importScripts and injects open tabs on permission change', () => {
+test('transformBackgroundJs reconciles all sites on permission change and stubs addHostAccessRequest', () => {
   const input = [
-    "importScripts('shared/sites.js');",
-    '',
+    'async function askForAccess(tabId) {',
+    '  if (!chrome.permissions.addHostAccessRequest) return;',
+    '  try {',
+    '    for (const pattern of missing) await chrome.permissions.addHostAccessRequest({ tabId, pattern });',
+    '  } catch (e) {}',
+    '}',
     'async function onPermissionsChanged() {',
-    '    await Promise.all([updateOptionalPermissions(), refreshIntro()]);',
+    '  await Promise.all([reconcileAll(optional()), refreshIntro()]);',
     '}'
   ].join('\n');
+
   const output = transformBackgroundJs(input);
 
-  assert.match(output, /^if \(typeof importScripts === 'function'\) importScripts\('shared\/sites\.js'\);/m);
-  assert.match(output, /await Promise\.all\(\[injectIntoOpenTabs\(contentScripts\), updateOptionalPermissions\(\), refreshIntro\(\)\]\);/);
+  assert.match(output, /await Promise\.all\(\[reconcileAll\(SITES\), refreshIntro\(\)\]\);/);
+  assert.match(output, /async function askForAccess\(\) \{\}/);
+  assert.doesNotMatch(output, /addHostAccessRequest/);
 });
 
-test('transformBackgroundJs throws if importScripts or onPermissionsChanged body is unexpected', () => {
+test('transformBackgroundJs throws if onPermissionsChanged body is unexpected', () => {
   assert.throws(
-    () => transformBackgroundJs('console.log("no import");'),
-    /Expected importScripts/
-  );
-  assert.throws(
-    () => transformBackgroundJs("importScripts('shared/sites.js');\nimportScripts('extra.js');"),
-    /Unexpected unguarded importScripts/
-  );
-  assert.throws(
-    () => transformBackgroundJs("importScripts('shared/sites.js');\nasync function onPermissionsChanged() { return; }"),
-    /Expected updateOptionalPermissions/
+    () => transformBackgroundJs('async function onPermissionsChanged() { return; }'),
+    /Expected reconcileAll\(optional\(\)\)/
   );
 });
 
-test('transformPopupJs checks all sites instead of only optional sites', () => {
+test('transformPopupJs adds chrome.tabs.query fallback when chrome.runtime.getContexts is absent', () => {
   const input = [
-    'const [result] = await Promise.all([',
-    '    Promise.all(siteRegistry.optional().map(async site => {',
-    '        granted[site.id] = await chrome.permissions.contains({ origins: site.matches });',
-    '    }))',
-    ']);'
+    'async function openSettings(hash) {',
+    '  const page = chrome.runtime.getURL("options/options.html");',
+    '  const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] }).catch(() => []);',
+    '}'
   ].join('\n');
 
   const output = transformPopupJs(input);
-  assert.match(output, /Promise\.all\(siteRegistry\.sites\.map\(async site =>/);
-  assert.doesNotMatch(output, /siteRegistry\.optional\(\)/);
-  assert.throws(() => transformPopupJs('console.log("other");'), /Expected siteRegistry\.optional\(\)/);
+
+  assert.match(output, /typeof chrome\.runtime\.getContexts === "function"/);
+  assert.match(output, /chrome\.tabs\.query\(\{ url: `\$\{page\}\*` \}\)/);
+  assert.throws(() => transformPopupJs('console.log("no getContexts");'), /Expected chrome\.runtime\.getContexts/);
 });
 
-test('transformPopupStateJs enables runtime permission checks and requests for all sites', () => {
-  const input = [
-    'function isGranted(id) {',
-    '    const site = siteRegistry.get(id);',
-    "    return Boolean(site) && (site.access === 'required' || granted[id] === true);",
-    '}',
-    'function siteTabs(site) {',
-    "    const permitted = record.access === 'required'",
-    '        ? Promise.resolve(true)',
-    '        : chrome.permissions.contains({ origins: record.matches });',
-    '    return permitted;',
-    '}',
-    'async function refreshPermissions() {',
-    '    await Promise.all(siteRegistry.optional().map(async site => {',
-    '        granted[site.id] = await chrome.permissions.contains({ origins: site.matches });',
-    '    }));',
-    '}',
-    'function requestSiteAccess(site, button) {',
-    "    if (!record || record.access !== 'optional') return;",
-    '}'
-  ].join('\n');
-
-  const output = transformPopupStateJs(input);
-  assert.match(output, /return Boolean\(site\) && granted\[id\] === true;/);
-  assert.match(output, /const permitted = chrome\.permissions\.contains\(\{ origins: record\.matches \}\);/);
-  assert.match(output, /await Promise\.all\(siteRegistry\.sites\.map\(async site =>/);
-  assert.match(output, /if \(!record\) return;/);
-
-  assert.throws(() => transformPopupStateJs('function isGranted() {}'), /Expected isGranted\(\) permission pattern/);
-});
-
-test('transformSharedGlobalExport mirrors globalThis export onto window and validates marker', () => {
-  const input = '(function (global) { global.widerRoomySites = {}; })(globalThis);\n';
-  const output = transformSharedGlobalExport(input, 'widerRoomySites');
-
-  assert.match(output, /window !== globalThis && globalThis\.widerRoomySites/);
-  assert.match(output, /window\.widerRoomySites = globalThis\.widerRoomySites;/);
-
-  assert.throws(
-    () => transformSharedGlobalExport('(function () {})();', 'widerRoomySites'),
-    /Expected "global\.widerRoomySites ="/
-  );
-});
-
-test('transformGeminiContentJs injects capabilities when missing and is a no-op when present', () => {
-  const missingCaps = [
-    '    function getLayoutStatus() {',
-    "        const status = 'active';",
-    '        return {',
-    "            site: 'gemini', protocolVersion: 2,",
-    '            width: { active: widthActive }, reading: { active: siteActive }',
-    '        };',
-    '    }'
-  ].join('\n');
-
-  const patched = transformGeminiContentJs(missingCaps);
-  assert.match(patched, /capabilities: \{ width: status, reading: siteActive \? 'active' : 'idle' \}/);
-
-  const alreadyHasCaps = [
-    '    function getLayoutStatus() {',
-    '        return {',
-    "            site: 'gemini', protocolVersion: 2,",
-    '            width: { active: widthActive }, reading: { active: siteActive },',
-    "            capabilities: { width: 'active' }",
-    '        };',
-    '    }'
-  ].join('\n');
-
-  assert.equal(transformGeminiContentJs(alreadyHasCaps), alreadyHasCaps);
-});
-
-test('buildFirefox copies allowlisted files and writes transformed manifest and background script', () => {
+test('buildFirefox copies built v4 files including fonts/options and writes transformed outputs', () => {
   const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'roomy-ff-test-'));
   const upstreamDir = path.join(tempRoot, 'upstream');
+  const distDir = path.join(upstreamDir, 'dist');
   const outDir = path.join(tempRoot, 'out');
 
   try {
     for (const rel of [
-      'src/shared/sites.js',
-      'src/shared/settings-utils.js',
-      'src/content/gemini-content.js',
-      'src/popup/popup.html',
-      'src/popup/popup.js',
-      'src/popup/state.js',
-      'src/help/help.html',
-      'src/help/help.html',
+      'content/gemini.js',
+      'content/gemini.css',
+      'popup/popup.html',
+      'options/options.html',
+      'options/options.js',
+      'fonts/fonts.css',
+      'ui/theme.js',
       '_locales/en/messages.json',
       'icons/icon16.png',
       'icons/icon48.png',
       'icons/icon128.png',
-      'LICENSE',
-      'tests/ignored.test.js',
-      'README.md'
+      'LICENSE'
     ]) {
-      const target = path.join(upstreamDir, rel);
+      const target = path.join(distDir, rel);
       mkdirSync(path.dirname(target), { recursive: true });
-      const content =
-        rel === '_locales/en/messages.json'
-          ? '{}'
-          : rel === 'src/shared/sites.js'
-            ? '(function (global) { global.widerRoomySites = {}; })(globalThis);\n'
-            : rel === 'src/shared/settings-utils.js'
-              ? '(function (global) { global.widerGeminiSettings = {}; })(globalThis);\n'
-              : rel === 'src/content/gemini-content.js'
-                ? 'function getLayoutStatus() {\n    return {\n        width: { active: widthActive }, reading: { active: siteActive }\n    };\n}\n'
-                : rel === 'src/popup/popup.js'
-                  ? 'Promise.all(siteRegistry.optional().map(async site => {\n    granted[site.id] = await chrome.permissions.contains({ origins: site.matches });\n}));\n'
-                  : rel === 'src/popup/state.js'
-                    ? [
-                        "return Boolean(site) && (site.access === 'required' || granted[id] === true);",
-                        "const permitted = record.access === 'required' ? Promise.resolve(true) : chrome.permissions.contains({ origins: record.matches });",
-                        'await Promise.all(siteRegistry.optional().map(async site => {',
-                        '    granted[site.id] = await chrome.permissions.contains({ origins: site.matches });',
-                        '}));',
-                        "if (!record || record.access !== 'optional') return;"
-                      ].join('\n')
-                    : `// ${rel}\n`;
-      writeFileSync(target, content, 'utf8');
+      writeFileSync(target, rel === '_locales/en/messages.json' ? '{}' : `// ${rel}\n`, 'utf8');
     }
 
     writeFileSync(
-      path.join(upstreamDir, 'src/background.js'),
-      "importScripts('shared/sites.js');\nasync function onPermissionsChanged() {\n    await Promise.all([updateOptionalPermissions(), refreshIntro()]);\n}\n",
+      path.join(distDir, 'background.js'),
+      [
+        'async function askForAccess(tabId) { if (!chrome.permissions.addHostAccessRequest) return; }',
+        'async function onPermissionsChanged() { await Promise.all([reconcileAll(optional()), refreshIntro()]); }'
+      ].join('\n'),
       'utf8'
     );
     writeFileSync(
-      path.join(upstreamDir, 'manifest.json'),
+      path.join(distDir, 'popup/popup.js'),
+      'const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] }).catch(() => []);\n',
+      'utf8'
+    );
+    writeFileSync(
+      path.join(distDir, 'manifest.json'),
       JSON.stringify({
         manifest_version: 3,
         name: 'Roomy',
-        version: '3.3.1',
-        background: { service_worker: 'src/background.js' }
+        version: '4.0.0',
+        minimum_chrome_version: '123',
+        background: { service_worker: 'background.js' }
       }),
       'utf8'
     );
 
     const summary = buildFirefox({ upstreamDir, outDir, config: TEST_CONFIG });
 
-    assert.equal(summary.version, '3.3.1');
+    assert.equal(summary.version, '4.0.0');
     assert.equal(existsSync(path.join(outDir, 'manifest.json')), true);
-    assert.equal(existsSync(path.join(outDir, 'src/background.js')), true);
-    assert.equal(existsSync(path.join(outDir, 'tests/ignored.test.js')), false);
-    assert.equal(existsSync(path.join(outDir, 'README.md')), false);
+    assert.equal(existsSync(path.join(outDir, 'background.js')), true);
+    assert.equal(existsSync(path.join(outDir, 'options/options.html')), true);
+    assert.equal(existsSync(path.join(outDir, 'fonts/fonts.css')), true);
 
     const builtManifest = JSON.parse(readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
-    assert.deepEqual(builtManifest.background.scripts, ['src/shared/sites.js', 'src/background.js']);
+    assert.deepEqual(builtManifest.background.scripts, ['background.js']);
+    assert.equal(builtManifest.minimum_chrome_version, undefined);
     assert.equal(builtManifest.browser_specific_settings.gecko.id, TEST_CONFIG.gecko.id);
-    assert.match(readFileSync(path.join(outDir, 'src/shared/sites.js'), 'utf8'), /window\.widerRoomySites = globalThis\.widerRoomySites;/);
-    assert.match(readFileSync(path.join(outDir, 'src/shared/settings-utils.js'), 'utf8'), /window\.widerGeminiSettings = globalThis\.widerGeminiSettings;/);
-    assert.match(readFileSync(path.join(outDir, 'src/content/gemini-content.js'), 'utf8'), /capabilities: \{ width: status, reading: siteActive \? 'active' : 'idle' \}/);
-    assert.match(readFileSync(path.join(outDir, 'src/background.js'), 'utf8'), /injectIntoOpenTabs\(contentScripts\)/);
-    assert.match(readFileSync(path.join(outDir, 'src/popup/popup.js'), 'utf8'), /siteRegistry\.sites\.map/);
-    assert.match(readFileSync(path.join(outDir, 'src/popup/state.js'), 'utf8'), /if \(!record\) return;/);
+    assert.match(readFileSync(path.join(outDir, 'background.js'), 'utf8'), /reconcileAll\(SITES\)/);
+    assert.doesNotMatch(readFileSync(path.join(outDir, 'background.js'), 'utf8'), /addHostAccessRequest/);
+    assert.match(readFileSync(path.join(outDir, 'popup/popup.js'), 'utf8'), /chrome\.tabs\.query/);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }
@@ -273,8 +184,8 @@ test('upsertUpdateEntry appends new versions and updates existing versions idemp
 
   const added = upsertUpdateEntry(initial, {
     id: 'roomy-firefox@beroberobaa.github.io',
-    version: '3.3.1',
-    updateLink: 'https://example.com/v3.3.1.xpi',
+    version: '4.0.0',
+    updateLink: 'https://example.com/v4.0.0.xpi',
     strictMinVersion: '142.0'
   });
 
@@ -282,12 +193,12 @@ test('upsertUpdateEntry appends new versions and updates existing versions idemp
 
   const updated = upsertUpdateEntry(added, {
     id: 'roomy-firefox@beroberobaa.github.io',
-    version: '3.3.1',
-    updateLink: 'https://example.com/v3.3.1-fixed.xpi',
+    version: '4.0.0',
+    updateLink: 'https://example.com/v4.0.0-fixed.xpi',
     strictMinVersion: '142.0'
   });
 
   const updates = updated.addons['roomy-firefox@beroberobaa.github.io'].updates;
   assert.equal(updates.length, 1);
-  assert.equal(updates[0].update_link, 'https://example.com/v3.3.1-fixed.xpi');
+  assert.equal(updates[0].update_link, 'https://example.com/v4.0.0-fixed.xpi');
 });
