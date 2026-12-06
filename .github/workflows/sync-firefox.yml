@@ -91,38 +91,20 @@ jobs:
           npm test
           npm run lint
 
-      - name: Sign unlisted XPI with Mozilla AMO
+      - name: Sign or fetch unlisted XPI from Mozilla AMO
         if: (steps.resolve.outputs.already_released != 'true') && (inputs.dry_run != true)
         id: sign
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
-        run: |
-          if [ -z "$AMO_JWT_ISSUER" ] || [ -z "$AMO_JWT_SECRET" ]; then
-            echo "Missing AMO_JWT_ISSUER or AMO_JWT_SECRET repository secrets." >&2
-            exit 1
-          fi
+        run: node scripts/sign-amo.mjs --source-dir dist/firefox --artifacts-dir web-ext-artifacts
 
-          npx web-ext sign --channel=unlisted \
-            -s dist/firefox \
-            -a web-ext-artifacts \
-            --api-key "$AMO_JWT_ISSUER" \
-            --api-secret "$AMO_JWT_SECRET"
-
-          VERSION="$(node -p "JSON.parse(require('fs').readFileSync('dist/firefox/manifest.json', 'utf8')).version")"
-          XPI_FILES=(web-ext-artifacts/*.xpi)
-          if [ "${#XPI_FILES[@]}" -ne 1 ] || [ ! -f "${XPI_FILES[0]}" ]; then
-            echo "Expected exactly 1 signed .xpi in web-ext-artifacts/, found ${#XPI_FILES[@]}." >&2
-            exit 1
-          fi
-
-          ASSET="roomy-firefox-${VERSION}.xpi"
-          cp "${XPI_FILES[0]}" "$ASSET"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+      - name: Pending AMO approval notice
+        if: steps.sign.outputs.status == 'pending'
+        run: echo "Roomy Firefox v${{ steps.sign.outputs.version }} is already uploaded to AMO and awaiting review; the next run will publish it automatically once approved."
 
       - name: Publish GitHub Release
-        if: (steps.resolve.outputs.already_released != 'true') && (inputs.dry_run != true)
+        if: steps.sign.outputs.status == 'signed'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.resolve.outputs.tag }}
@@ -133,7 +115,7 @@ jobs:
             --notes "Automated Firefox MV3 build synced from Planetes1mal/roomy ($TAG)."
 
       - name: Update updates.json and push
-        if: (steps.resolve.outputs.already_released != 'true') && (inputs.dry_run != true)
+        if: steps.sign.outputs.status == 'signed'
         env:
           TAG: ${{ steps.resolve.outputs.tag }}
           VERSION: ${{ steps.sign.outputs.version }}
