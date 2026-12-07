@@ -37,6 +37,15 @@
               "strict_min_version": "142.0"
             }
           }
+        },
+        {
+          "version": "4.0.1",
+          "update_link": "https://github.com/beroberobaa/roomy-firefox/releases/download/v4.0.1/roomy-firefox-4.0.1.xpi",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "142.0"
+            }
+          }
         }
       ]
     }
