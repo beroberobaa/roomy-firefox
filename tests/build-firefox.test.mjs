@@ -82,6 +82,17 @@ test('transformBackgroundJs reconciles all sites on permission change and stubs 
   assert.doesNotMatch(output, /addHostAccessRequest/);
 });
 
+test('transformBackgroundJs leaves v4.0.4 native required-site restoration untouched', () => {
+  const input = [
+    'async function onPermissionsChanged(change = {}) {',
+    '  const restored = SITES.filter((site) => site.access === "required" && site.matches.some((match) => change.origins?.includes(match)));',
+    '  await Promise.all([reconcileAll([...restored, ...optional()]), refreshIntro()]);',
+    '}'
+  ].join('\n');
+
+  assert.equal(transformBackgroundJs(input), input);
+});
+
 test('transformBackgroundJs throws if onPermissionsChanged body is unexpected', () => {
   assert.throws(
     () => transformBackgroundJs('async function onPermissionsChanged() { return; }'),

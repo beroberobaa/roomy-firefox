@@ -34,6 +34,7 @@ const REQUIRED_FILES = [
 const BG_ON_PERMISSIONS_PATTERN = /\bfunction\s+onPermissionsChanged\s*\(/;
 const BG_ON_PERMISSIONS_TARGET = 'await Promise.all([reconcileAll(optional()), refreshIntro()]);';
 const BG_ON_PERMISSIONS_REPLACEMENT = 'await Promise.all([reconcileAll(SITES), refreshIntro()]);';
+const BG_ON_PERMISSIONS_NATIVE_PATTERN = /reconcileAll\(\[\.\.\.restored,\s*\.\.\.optional\(\)\]\)|reconcileAll\(SITES\)/;
 const BG_ASK_FOR_ACCESS_SIGNATURE = 'async function askForAccess(tabId)';
 const POPUP_GET_CONTEXTS_TARGET =
   'chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] }).catch(() => [])';
@@ -128,10 +129,11 @@ export function transformBackgroundJs(source) {
 
   let transformed = source;
   if (BG_ON_PERMISSIONS_PATTERN.test(transformed)) {
-    if (!transformed.includes(BG_ON_PERMISSIONS_TARGET)) {
+    if (transformed.includes(BG_ON_PERMISSIONS_TARGET)) {
+      transformed = transformed.replace(BG_ON_PERMISSIONS_TARGET, BG_ON_PERMISSIONS_REPLACEMENT);
+    } else if (!BG_ON_PERMISSIONS_NATIVE_PATTERN.test(transformed)) {
       throw new Error('Expected reconcileAll(optional()) call in onPermissionsChanged() in background.js.');
     }
-    transformed = transformed.replace(BG_ON_PERMISSIONS_TARGET, BG_ON_PERMISSIONS_REPLACEMENT);
   }
 
   if (transformed.includes('chrome.permissions.addHostAccessRequest')) {
